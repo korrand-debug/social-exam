@@ -161,6 +161,7 @@ function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clea
 
 /* ---------- 실시간 연결 ----------
  가입이 필요 없는 공개 중계 서버(MQTT)를 써요. 방 번호 끝자리로 어느 서버인지 정해져요.
+ 마지막 소식을 보관해 주는 HiveMQ를 먼저 쓰고, 안 되면 다음 서버로 넘어가요 (EMQX는 보관을 안 해 줘서 맨 나중이에요).
  오가는 내용은 방 번호로 만든 열쇠로 잠가서, 중계 서버에서는 이름과 답을 읽을 수 없어요. */
 const TEST=window.EXAM_TEST_BROKER;
 const BROKERS=TEST?[{u:TEST},{u:TEST},{u:TEST}]:[{u:'wss://broker.emqx.io:8084/mqtt'},{u:'wss://broker.hivemq.com:8884/mqtt'},{u:'wss://public.cloud.shiftr.io',o:{username:'public',password:'public'}}];
@@ -174,13 +175,13 @@ async function keys(code){const k=await crypto.subtle.importKey('raw',T8.encode(
 const BUS={subs:[],keep:{},hit:(p,t)=>p.endsWith('+')?t.startsWith(p.slice(0,-1)):p===t,join(ps,fn){const s={ps,fn};this.subs.push(s);setTimeout(()=>{for(const t in this.keep)if(ps.some(p=>this.hit(p,t)))fn(t,JSON.parse(this.keep[t]))},0);return s},pub(t,o){const m=JSON.stringify(o);this.keep[t]=m;this.subs.forEach(s=>s.ps.some(p=>this.hit(p,t))&&setTimeout(()=>s.fn(t,JSON.parse(m)),0))}};
 /* 방에 연결해요. subs 예: ['h','s/+']. 돌려주는 것: pub(주제, 내용) · clear(주제) · end() */
 function connect(code,subs,onMsg,onSt){let dead=false,c=null,K=null,tx=Promise.resolve(),rx=Promise.resolve();
- if(DEMO){const s=BUS.join(subs.map(x=>code+'/'+x),(t,d)=>{if(!dead)onMsg(t.slice(code.length+1),d)});setTimeout(()=>onSt('on'),0);return{pub:(t,o)=>BUS.pub(code+'/'+t,o),clear(t){delete BUS.keep[code+'/'+t]},end(){dead=true;BUS.subs=BUS.subs.filter(x=>x!==s)}}}
+ if(DEMO){const s=BUS.join(subs.map(x=>code+'/'+x),(t,d)=>{if(!dead)onMsg(t.slice(code.length+1),d)});setTimeout(()=>onSt('on'),0);return{pub:(t,o,once)=>{if(!once)BUS.pub(code+'/'+t,o)},clear(t){delete BUS.keep[code+'/'+t]},end(){dead=true;BUS.subs=BUS.subs.filter(x=>x!==s)}}}
  if(!window.mqtt||!window.crypto||!crypto.subtle){setTimeout(()=>onSt('nolib'),0);return{pub(){},clear(){},end(){}}}
  keys(code).then(k=>{if(dead)return;K=k;const b=BROKERS[brokerOf(code)];
   try{c=mqtt.connect(b.u,Object.assign({clientId:'exam_'+rid(),clean:true,keepalive:30,reconnectPeriod:2500,connectTimeout:8000},b.o||{}))}catch(e){onSt('err');return}
   c.on('connect',()=>{c.subscribe(subs.map(x=>K.t+'/'+x),{qos:1});onSt('on')});for(const[e,s]of[['reconnect','re'],['offline','off'],['error','err']])c.on(e,()=>{if(!dead)onSt(s)});
   c.on('message',(t,m)=>{const s=m.toString();if(!s)return;rx=rx.then(async()=>{let d;try{const u=u64(s);d=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:u.slice(0,12)},K.k,u.slice(12))))}catch(e){return}if(!dead&&d&&typeof d==='object')try{onMsg(t.slice(K.t.length+1),d)}catch(e){console.error(e)}})})}).catch(()=>onSt('err'));
- return{pub(t,o){const s=JSON.stringify(o);tx=tx.then(async()=>{if(!c||!c.connected||dead)return;const iv=crypto.getRandomValues(new Uint8Array(12)),e=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},K.k,T8.encode(s))),u=new Uint8Array(12+e.length);u.set(iv);u.set(e,12);c.publish(K.t+'/'+t,b64(u),{qos:1,retain:true})}).catch(()=>{})},
+ return{pub(t,o,once){const s=JSON.stringify(o);tx=tx.then(async()=>{if(!c||!c.connected||dead)return;const iv=crypto.getRandomValues(new Uint8Array(12)),e=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},K.k,T8.encode(s))),u=new Uint8Array(12+e.length);u.set(iv);u.set(e,12);c.publish(K.t+'/'+t,b64(u),{qos:1,retain:!once})}).catch(()=>{})},
   clear(t){tx=tx.then(()=>{if(c&&c.connected)c.publish(K.t+'/'+t,'',{qos:1,retain:true})})},end(){tx.then(()=>{dead=true;if(c)c.end(false)})}}}
 const NET={on:['연결됨','on'],re:['다시 연결 중','bad'],off:['연결 끊김','bad'],err:['연결 오류','bad'],nolib:['인터넷 확인 필요','bad'],wait:['연결 중','']};
 const netHTML=s=>`<span class="net ${(NET[s]||NET.wait)[1]}">${DEMO?'체험판':(NET[s]||NET.wait)[0]}</span>`;
@@ -195,7 +196,7 @@ function student(code0){
  // me: 내 번호 id, 닉네임 n, 시험 g, 문제 순서 o, 쓴 답 a(패스는 빈칸), 시작·끝난 때, 화면 나간 횟수 lv, 쓰던 글 df
  function enter(){me=ls.get('stu_'+code,null);if(!me||!/^[a-z0-9]{10}$/.test(me.id||''))me={id:rid(),n:'',g:'',o:null,a:[],t0:0,t1:0,lv:0,df:''};if(me.h&&me.o)S.h=me.h;
   const nv=performance.getEntriesByType&&performance.getEntriesByType('navigation')[0];if(nv&&nv.type==='reload'&&me.lv>0&&Date.now()-(me.hid||0)<8000){me.lv--;me.hid=0;saveMe()}}
- function dial(){if(cli)return;S.t0=Date.now();cli=connect(code,['h'],(t,d)=>onState(d),st=>{S.on=st;if(st==='on')send();net()})}
+ function dial(){if(cli)return;S.t0=Date.now();cli=connect(code,['h','r'],(t,d)=>t==='h'?onState(d):d.w==='h'&&setTimeout(send,Math.random()*900),st=>{S.on=st;if(st==='on')send();net()})}
  function net(){const e=$('#s-net',root);if(e)e.innerHTML=netHTML(S.on);const k=$('#s-ack',root);if(k)k.innerHTML=S.ack?'선생님께 결과가 전달됐어요.':'선생님께 결과를 보내고 있어요. 이 화면을 그대로 두세요.'}
  const over=()=>!!me.o&&(me.a.length>=me.o.length||S.h&&S.h.ph==='end');
  function send(){if(!cli||S.on!=='on'||!me||!me.n)return;const o={n:me.n,g:me.g};if(me.o){o.o=me.o;o.a=me.a;o.t0=me.t0;o.t1=me.t1;o.lv=me.lv;o.f=over()?1:0}cli.pub('s/'+me.id,o);S.last=Date.now()}
@@ -249,7 +250,7 @@ function student(code0){
 function host(){
  const root=$('#host'),dlg=$('#dlg');root.hidden=false;if(!DEMO)document.title='선생님 화면 · 우리반 사회 시험';
  // H: 방 번호 code, 선생님 번호 tk, 단계 ph, 시험 gid, 고친 채점 mk, 학생 M. rv 는 다른 컴퓨터와 맞추는 차례 번호예요
- const fresh=bi=>({code:newCode(bi||0),tk:String(1000+Math.random()*9000|0),ph:'lobby',gid:rid(8),rv:1,ts:0,te:0,mk:{},M:{},ord:[],kick:{}});
+ const fresh=bi=>({code:newCode(bi==null?1:bi),tk:String(1000+Math.random()*9000|0),ph:'lobby',gid:rid(8),rv:1,ts:0,te:0,mk:{},M:{},ord:[],kick:{}});
  const H=Object.assign(fresh(),ls.get('host',{})||{});let cli=null,st='wait',tab=H.ph==='lobby'?'join':H.tab||'prog',sort='n',bots={},conf={},hold=false,open=null,th='',synced=false,pt=0;
  for(const id of [...H.ord])if(id.startsWith('bot')||!H.M[id]){delete H.M[id];H.ord=H.ord.filter(x=>x!==id)}for(const id of H.ord)H.M[id].seen=0;
  const save=()=>{const o={...H,tab,M:{},ord:H.ord.filter(id=>!id.startsWith('bot'))};for(const id of o.ord)o.M[id]=H.M[id];ls.set('host',o)};
@@ -260,17 +261,17 @@ function host(){
  function pub(){clearTimeout(pt);pt=0;if(!cli||st!=='on'||!synced)return;cli.pub('h',{v:BANK.v,gid:H.gid,ph:H.ph,rv:H.rv,tk:th,ts:H.ts,te:H.te,mk:H.mk,k:Object.keys(H.kick),dn:H.ord.filter(id=>H.M[id].f)})}
  const pubSoon=()=>{if(!pt)pt=setTimeout(pub,250)},change=()=>{H.rv++;save();pub();draw()};
  function dial(){if(cli)cli.end();st='wait';synced=false;const code=H.code;sha(code+':'+H.tk).then(x=>{th=x;
-  cli=connect(code,['h','s/+'],onMsg,s=>{if(code!==H.code)return;st=s;const e=$('#h-net');if(e)e.innerHTML=netHTML(s);
+  cli=connect(code,['h','s/+','r'],onMsg,s=>{if(code!==H.code)return;st=s;const e=$('#h-net');if(e)e.innerHTML=netHTML(s);last['#h-top']='';draw();
    // 먼저 이 방에 남아 있는 소식을 받아 본 다음에 내 소식을 보내요 (다른 컴퓨터에서 이어 볼 때를 위해)
-   if(s==='on')setTimeout(()=>{if(code===H.code){synced=true;pub()}},DEMO?0:1200)})});
+   if(s==='on')setTimeout(()=>{if(code===H.code){synced=true;pub();cli.pub('r',{w:'h'},1)}},DEMO?0:1200)})});
   setTimeout(()=>{if(code===H.code&&st!=='on'&&!H.ord.length&&H.ph==='lobby'&&!DEMO&&!TEST&&window.mqtt){Object.assign(H,fresh((brokerOf(H.code)+1)%3));save();dial();draw()}},10000)}
  function onHost(d){if(d.tk!==th){if(d.tk&&!H.ord.length&&H.ph==='lobby'){Object.assign(H,fresh(brokerOf(H.code)));save();dial();draw()}return}
   if(!(d.rv>H.rv)){if(d.rv<H.rv)pubSoon();return}
   if(d.gid!==H.gid){for(const id of H.ord)blank(H.M[id])}
   Object.assign(H,{gid:String(d.gid),ph:['lobby','play','end'].includes(d.ph)?d.ph:'lobby',rv:+d.rv||1,ts:+d.ts||0,te:+d.te||0,mk:d.mk&&typeof d.mk==='object'?d.mk:{}});(d.k||[]).forEach(id=>{if(!H.kick[id])H.kick[id]=Date.now();drop(id)});if(H.ph!=='lobby'&&tab==='join'&&!H.ts)tab='prog';save();draw()}
  const blank=m=>Object.assign(m,{o:null,a:[],t0:0,t1:0,lv:0,f:0}),drop=id=>{delete H.M[id];H.ord=H.ord.filter(x=>x!==id)};
- function onMsg(t,d){if(t==='h'){onHost(d);return}const id=t.split('/').pop();if(!/^[a-z0-9]{8,14}$/.test(id)||H.kick[id])return;const n=String(d.n||'').replace(/\s+/g,' ').trim().slice(0,10);if(!n)return;
-  let m=H.M[id];if(!m){if(H.ord.length>=60)return;m=H.M[id]=blank({});H.ord.push(id)}m.n=n;m.seen=Date.now();
+ function onMsg(t,d){if(t==='h'){onHost(d);return}if(t==='r'){if(d.w==='l')pub();return}const id=t.split('/').pop();if(!/^[a-z0-9]{8,14}$/.test(id)||H.kick[id])return;const n=String(d.n||'').replace(/\s+/g,' ').trim().slice(0,10);if(!n)return;
+  let m=H.M[id];if(!m){if(H.ord.length>=60)return;m=H.M[id]=blank({});H.ord.push(id);pubSoon()}m.n=n;m.seen=Date.now();
   if(d.g===H.gid&&Array.isArray(d.o)&&Array.isArray(d.a)){const o=[...new Set(d.o.map(x=>x|0))].filter(x=>x>=0&&x<NQ),a=d.a.slice(0,o.length).map(x=>String(x==null?'':x).slice(0,30));
    if(!m.o||a.length>=m.a.length){const f=d.f?1:0,nw=f&&!m.f;Object.assign(m,{o,a,t0:+d.t0||0,t1:+d.t1||0,lv:clamp(d.lv|0,0,999),f});if(nw)pubSoon()}}
   else if(d.g!==H.gid&&m.o)blank(m);later()}
@@ -279,7 +280,7 @@ function host(){
  /* --- 시험 흐름 --- */
  function start(){H.ph='play';H.gid=rid(8);H.ts=Date.now();H.te=0;H.mk={};for(const id of H.ord)blank(H.M[id]);for(const id in bots)bots[id].o=null;tab='prog';change()}
  function finish(){H.ph='end';H.te=Date.now();tab='res';change()}
- function again(){H.ph='lobby';H.gid=rid(8);H.ts=H.te=0;H.mk={};for(const id of H.ord)blank(H.M[id]);for(const id in bots)bots[id].o=null;tab='join';open=null;if(dlg.open)dlg.close();change()}
+ function again(){H.ph='lobby';H.gid=rid(8);H.ts=H.te=0;H.mk={};for(const id of [...H.ord])if(!on(id)&&!bots[id]){cli.clear('s/'+id);drop(id)}for(const id of H.ord)blank(H.M[id]);for(const id in bots)bots[id].o=null;tab='join';open=null;if(dlg.open)dlg.close();change()}
  function mark(i,k,v){const m=H.mk[i]=H.mk[i]||{};if(V[i].has(k)===!!v)delete m[k];else m[k]=v?1:0;if(!Object.keys(m).length)delete H.mk[i];change()}
 
  /* --- 연습 학생 (선생님이 혼자 시험해 볼 때) --- */
@@ -301,7 +302,7 @@ function host(){
   ({join:vJoin,prog:vProg,res:vRes,q:vQ})[H.ph==='lobby'?'join':tab]();if(open&&dlg.open)detail(open)}
  function vJoin(){const n=H.ord.length;
   if(!$('#h-qr')||$('#h-qr').dataset.c!==H.code){last={'#h-top':last['#h-top']};$('#h-body').innerHTML=`<div class="lob"><section class="paper qr"><canvas id="h-qr" data-c="${H.code}" width="560" height="560" role="img" aria-label="학생 접속 QR 코드"></canvas><div>방 번호<div class="cd">${H.code}</div></div><small>${DEMO?'체험판이라 이 QR로는 들어올 수 없어요.':location.protocol==='file:'?'파일로 열면 학생이 들어올 수 없어요. 인터넷 주소로 열어 주세요.':esc(url().replace(/^https?:\/\//,''))}</small></section><section class="paper pan" id="h-ros"></section></div>`;qr()}
-  set('#h-ros',`<div class="row"><h2>${n?`${n}명이 들어왔어요`:'학생을 기다리고 있어요'}</h2><span class="sp"></span>${H.ph==='lobby'?`<button class="btn" data-act="start" style="font-size:1.25em">시험 시작 (${QN}문제)</button>`:''}</div>${n?`<div class="ros">${H.ord.map(id=>`<div class="${on(id)?'':'off'}"><span>${esc(nameOf(id))}</span><button class="x" data-act="kick" data-k="k${id}" data-id="${id}" aria-label="${esc(nameOf(id))} 내보내기">×</button></div>`).join('')}</div>`:'<p class="emp">태블릿으로 QR을 찍고 닉네임을 쓰면 여기에 이름이 나와요.</p>'}<p class="sm">${H.ph==='lobby'?'시작한 뒤에 들어온 학생도 시험을 볼 수 있어요.':H.ph==='play'?'지금 들어와도 시험을 볼 수 있어요.':'시험이 끝났어요. 새 시험을 준비하면 다시 들어올 수 있어요.'} 이름 옆의 ×를 누르면 그 학생의 답이 지워지고 처음부터 다시 들어와요.</p>${H.ph==='lobby'?`<div class="row" style="margin-top:1em"><button class="btn w s" data-act="bots">연습 학생 5명 넣기</button>${Object.keys(bots).length?'<button class="btn w s" data-act="nobots">연습 학생 빼기</button>':''}${TW('room','새 방 만들기','한 번 더 누르면 방 번호가 바뀌어요')}</div>`:''}`)}
+  const rd=st==='on'||H.ph!=='lobby';$('#h-qr').style.opacity=rd?1:.08;$('.qr .cd').textContent=rd?H.code:'연결 중';set('#h-ros',`<div class="row"><h2>${n?`${n}명이 들어왔어요`:'학생을 기다리고 있어요'}</h2><span class="sp"></span>${H.ph==='lobby'?`<button class="btn" data-act="start" style="font-size:1.25em">시험 시작 (${QN}문제)</button>`:''}</div>${n?`<div class="ros">${H.ord.map(id=>`<div class="${on(id)?'':'off'}"><span>${esc(nameOf(id))}</span><button class="x" data-act="kick" data-k="k${id}" data-id="${id}" aria-label="${esc(nameOf(id))} 내보내기">×</button></div>`).join('')}</div>`:'<p class="emp">태블릿으로 QR을 찍고 닉네임을 쓰면 여기에 이름이 나와요.</p>'}<p class="sm">${H.ph==='lobby'?'시작한 뒤에 들어온 학생도 시험을 볼 수 있어요.':H.ph==='play'?'지금 들어와도 시험을 볼 수 있어요.':'시험이 끝났어요. 새 시험을 준비하면 다시 들어올 수 있어요.'} 이름 옆의 ×를 누르면 그 학생의 답이 지워지고 처음부터 다시 들어와요.</p>${H.ph==='lobby'?`<div class="row" style="margin-top:1em"><button class="btn w s" data-act="bots">연습 학생 5명 넣기</button>${Object.keys(bots).length?'<button class="btn w s" data-act="nobots">연습 학생 빼기</button>':''}${TW('room','새 방 만들기','한 번 더 누르면 방 번호가 바뀌어요')}</div>`:''}`)}
  function qr(){const c=$('#h-qr'),g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,560,560);if(!window.qrcode)return;const q=qrcode(0,'M');q.addData(url());q.make();const n=q.getModuleCount(),s=Math.floor(560/(n+2)),o=(560-s*n)/2|0;g.fillStyle=DEMO?'#dbb8be':'#15161a';for(let r=0;r<n;r++)for(let k=0;k<n;k++)if(q.isDark(r,k))g.fillRect(o+k*s,o+r*s,s,s)}
  function vProg(){const R=L().sort(byName),d=R.filter(x=>x.g.done).length,go=R.filter(x=>x.m.o).length;
   set('#h-body',`<div class="sumr"><span><b>${d}</b> / ${R.length}명 끝냄</span><span><b>${go-d}</b>명 ${H.ph==='play'?'푸는 중':'다 못 품'}</span>${H.ts?`<span>${H.ph==='play'?`시작한 지 ${Math.floor((Date.now()-H.ts)/60000)}분`:`${mmss(H.te-H.ts)} 동안 봤어요`}</span>`:''}${R.length&&d===R.length?'<button class="btn s" data-act="tab" data-t="res">모두 끝났어요. 결과 보기</button>':''}</div>${R.length?`<div class="brd">${R.map(x=>{const p=x.m.a.length,n=x.g.n||QN,live=on(x.id);return`<section class="paper st ${x.g.done?'done':live||H.ph==='end'?'':'off'}"><div class="h"><b>${esc(x.n)}</b><span>${p}<small class="sm"> / ${n}</small></span></div><div class="omr" style="--c:${n>25?25:n}">${omr(x.m.a,n)}</div><div class="f"><span>${x.g.done?`다 풀었어요 · ${mmss(x.m.t1-x.m.t0)}`:!x.m.o?'시작 전':H.ph==='end'?'다 못 풀었어요':live?'푸는 중':'<span class="bad">접속 끊김</span>'}</span>${x.m.lv?`<span class="bad">화면 나감 ${x.m.lv}번</span>`:''}</div></section>`}).join('')}</div><p class="sm" style="margin-top:1em">까만 칸은 답을 쓴 문제, 가로줄은 패스한 문제예요. 맞고 틀린 것은 이 화면에 나오지 않으니 TV에 띄워도 괜찮아요.</p>`:'<section class="paper emp">아직 들어온 학생이 없어요. 학생 접속에서 QR을 보여 주세요.</section>'}`)}
@@ -316,8 +317,8 @@ function host(){
  // 방 번호와 선생님 번호가 맞으면 그 방의 시험을 이 컴퓨터로 이어 받아요
  async function load(c,t){const say=m=>{const e=$('#h-lm');if(e)e.textContent=m},btn=$('#h-ld');if(c.length!==5||t.length!==4){say('방 번호는 숫자 5개, 선생님 번호는 숫자 4개예요.');return}
   if(c===H.code){say('지금 보고 있는 시험이에요.');return}btn.disabled=true;say('찾고 있어요.');const want=await sha(c+':'+t);let done=false,bad=false;
-  const k=connect(c,['h'],(_,d)=>{if(done)return;if(d.tk!==want){bad=true;return}done=true;k.end();if(cli)wipe();Object.assign(H,fresh(),{code:c,tk:t,gid:String(d.gid),ph:d.ph,rv:+d.rv||1,ts:+d.ts||0,te:+d.te||0,mk:d.mk||{},kick:{}});(d.k||[]).forEach(id=>H.kick[id]=Date.now());bots={};tab=H.ph==='lobby'?'join':H.ph==='end'?'res':'prog';dlg.close();save();dial();draw();toast('시험을 불러왔어요')},()=>{});
-  setTimeout(()=>{if(done)return;done=true;k.end();if(btn.isConnected)btn.disabled=false;say(bad?'선생님 번호가 맞지 않아요.':'그 방을 찾지 못했어요. 번호와 인터넷 연결을 확인해 주세요.')},9000)}
+  const k=connect(c,['h'],(_,d)=>{if(done)return;if(d.tk!==want){bad=true;return}done=true;k.end();if(cli)wipe();Object.assign(H,fresh(),{code:c,tk:t,gid:String(d.gid),ph:d.ph,rv:+d.rv||1,ts:+d.ts||0,te:+d.te||0,mk:d.mk||{},kick:{}});(d.k||[]).forEach(id=>H.kick[id]=Date.now());bots={};tab=H.ph==='lobby'?'join':H.ph==='end'?'res':'prog';dlg.close();save();dial();draw();toast('시험을 불러왔어요')},x=>{if(x==='on')setTimeout(()=>k.pub('r',{w:'l'},1),900)});
+  setTimeout(()=>{if(done)return;done=true;k.end();if(btn.isConnected)btn.disabled=false;say(bad?'선생님 번호가 맞지 않아요.':'그 방을 찾지 못했어요. 번호와 인터넷 연결을 확인해 주세요.')},12000)}
  // 아무도 들어오지 않은 방만 서버에서 지워요
  function wipe(){if(H.ph==='lobby'&&!H.ord.some(id=>!id.startsWith('bot')))cli.clear('h')}
 
