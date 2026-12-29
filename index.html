@@ -161,10 +161,11 @@ function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clea
 
 /* ---------- 실시간 연결 ----------
  가입이 필요 없는 공개 중계 서버(MQTT)를 써요. 방 번호 끝자리로 어느 서버인지 정해져요.
- 마지막 소식을 보관해 주는 HiveMQ를 먼저 쓰고, 안 되면 다음 서버로 넘어가요 (EMQX는 보관을 안 해 줘서 맨 나중이에요).
+ 가장 빠르고 안정적인 EMQX(0번)로 시험을 보고, 연결이 안 될 때만 다음 서버로 넘어가요.
+ EMQX는 지난 소식을 보관하지 않아서, 시험 결과는 HiveMQ와 shiftr(1·2번)에도 잠가서 맡겨 둬요.
  오가는 내용은 방 번호로 만든 열쇠로 잠가서, 중계 서버에서는 이름과 답을 읽을 수 없어요. */
 const TEST=window.EXAM_TEST_BROKER;
-const BROKERS=TEST?[{u:TEST},{u:TEST},{u:TEST}]:[{u:'wss://broker.emqx.io:8084/mqtt'},{u:'wss://broker.hivemq.com:8884/mqtt'},{u:'wss://public.cloud.shiftr.io',o:{username:'public',password:'public'}}];
+const BROKERS=TEST?TEST.split(' ').map(u=>({u})):[{u:'wss://broker.emqx.io:8084/mqtt'},{u:'wss://broker.hivemq.com:8884/mqtt'},{u:'wss://public.cloud.shiftr.io',o:{username:'public',password:'public'}}];
 const brokerOf=code=>(+String(code).slice(-1)||0)%3;
 const newCode=bi=>String(1000+Math.random()*9000|0)+pick([0,1,2,3,4,5,6,7,8,9].filter(x=>x%3===bi));
 const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''),T8=new TextEncoder();
@@ -174,15 +175,18 @@ async function keys(code){const k=await crypto.subtle.importKey('raw',T8.encode(
  return{t:'woori-exam/v1/'+hex(d.slice(0,10)),k:await crypto.subtle.importKey('raw',d.slice(16,48),'AES-GCM',false,['encrypt','decrypt'])}}
 const BUS={subs:[],keep:{},hit:(p,t)=>p.endsWith('+')?t.startsWith(p.slice(0,-1)):p===t,join(ps,fn){const s={ps,fn};this.subs.push(s);setTimeout(()=>{for(const t in this.keep)if(ps.some(p=>this.hit(p,t)))fn(t,JSON.parse(this.keep[t]))},0);return s},pub(t,o){const m=JSON.stringify(o);this.keep[t]=m;this.subs.forEach(s=>s.ps.some(p=>this.hit(p,t))&&setTimeout(()=>s.fn(t,JSON.parse(m)),0))}};
 /* 방에 연결해요. subs 예: ['h','s/+']. 돌려주는 것: pub(주제, 내용) · clear(주제) · end() */
-function connect(code,subs,onMsg,onSt){let dead=false,c=null,K=null,tx=Promise.resolve(),rx=Promise.resolve();
+function connect(code,subs,onMsg,onSt,bi=brokerOf(code)){let dead=false,c=null,K=null,tx=Promise.resolve(),rx=Promise.resolve();
  if(DEMO){const s=BUS.join(subs.map(x=>code+'/'+x),(t,d)=>{if(!dead)onMsg(t.slice(code.length+1),d)});setTimeout(()=>onSt('on'),0);return{pub:(t,o,once)=>{if(!once)BUS.pub(code+'/'+t,o)},clear(t){delete BUS.keep[code+'/'+t]},end(){dead=true;BUS.subs=BUS.subs.filter(x=>x!==s)}}}
  if(!window.mqtt||!window.crypto||!crypto.subtle){setTimeout(()=>onSt('nolib'),0);return{pub(){},clear(){},end(){}}}
- keys(code).then(k=>{if(dead)return;K=k;const b=BROKERS[brokerOf(code)];
-  try{c=mqtt.connect(b.u,Object.assign({clientId:'exam_'+rid(),clean:true,keepalive:30,reconnectPeriod:2500,connectTimeout:8000},b.o||{}))}catch(e){onSt('err');return}
-  c.on('connect',()=>{c.subscribe(subs.map(x=>K.t+'/'+x),{qos:1});onSt('on')});for(const[e,s]of[['reconnect','re'],['offline','off'],['error','err']])c.on(e,()=>{if(!dead)onSt(s)});
+ keys(code).then(k=>{if(dead)return;K=k;const b=BROKERS[bi];
+  try{c=mqtt.connect(b.u,Object.assign({clientId:'exam_'+rid(),clean:true,keepalive:30,reconnectPeriod:1200,connectTimeout:6000},b.o||{}))}catch(e){onSt('err');return}
+  c.on('connect',()=>{if(subs.length)c.subscribe(subs.map(x=>K.t+'/'+x),{qos:1});onSt('on')});for(const[e,s]of[['reconnect','re'],['offline','off'],['error','err']])c.on(e,()=>{if(!dead)onSt(s)});
   c.on('message',(t,m)=>{const s=m.toString();if(!s)return;rx=rx.then(async()=>{let d;try{const u=u64(s);d=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:u.slice(0,12)},K.k,u.slice(12))))}catch(e){return}if(!dead&&d&&typeof d==='object')try{onMsg(t.slice(K.t.length+1),d)}catch(e){console.error(e)}})})}).catch(()=>onSt('err'));
  return{pub(t,o,once){const s=JSON.stringify(o);tx=tx.then(async()=>{if(!c||!c.connected||dead)return;const iv=crypto.getRandomValues(new Uint8Array(12)),e=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},K.k,T8.encode(s))),u=new Uint8Array(12+e.length);u.set(iv);u.set(e,12);c.publish(K.t+'/'+t,b64(u),{qos:1,retain:!once})}).catch(()=>{})},
   clear(t){tx=tx.then(()=>{if(c&&c.connected)c.publish(K.t+'/'+t,'',{qos:1,retain:true})})},end(){tx.then(()=>{dead=true;if(c)c.end(false)})}}}
+// 글을 줄여서(gzip) 보내고 다시 펴요
+const zip=async o=>{const s=JSON.stringify(o);try{return{z:b64(new Uint8Array(await new Response(new Blob([s]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()))}}catch(e){return{j:s}}};
+const unzip=async d=>{try{return JSON.parse(d.z?await new Response(new Blob([u64(d.z)]).stream().pipeThrough(new DecompressionStream('gzip'))).text():d.j)}catch(e){return null}};
 const NET={on:['연결됨','on'],re:['다시 연결 중','bad'],off:['연결 끊김','bad'],err:['연결 오류','bad'],nolib:['인터넷 확인 필요','bad'],wait:['연결 중','']};
 const netHTML=s=>`<span class="net ${(NET[s]||NET.wait)[1]}">${DEMO?'체험판':(NET[s]||NET.wait)[0]}</span>`;
 
@@ -250,7 +254,7 @@ function student(code0){
 function host(){
  const root=$('#host'),dlg=$('#dlg');root.hidden=false;if(!DEMO)document.title='선생님 화면 · 우리반 사회 시험';
  // H: 방 번호 code, 선생님 번호 tk, 단계 ph, 시험 gid, 고친 채점 mk, 학생 M. rv 는 다른 컴퓨터와 맞추는 차례 번호예요
- const fresh=bi=>({code:newCode(bi==null?1:bi),tk:String(1000+Math.random()*9000|0),ph:'lobby',gid:rid(8),rv:1,ts:0,te:0,mk:{},M:{},ord:[],kick:{}});
+ const fresh=bi=>({code:newCode(bi||0),tk:String(1000+Math.random()*9000|0),ph:'lobby',gid:rid(8),rv:1,ts:0,te:0,mk:{},M:{},ord:[],kick:{}});
  const H=Object.assign(fresh(),ls.get('host',{})||{});let cli=null,st='wait',tab=H.ph==='lobby'?'join':H.tab||'prog',sort='n',bots={},conf={},hold=false,open=null,th='',synced=false,pt=0;
  for(const id of [...H.ord])if(id.startsWith('bot')||!H.M[id]){delete H.M[id];H.ord=H.ord.filter(x=>x!==id)}for(const id of H.ord)H.M[id].seen=0;
  const save=()=>{const o={...H,tab,M:{},ord:H.ord.filter(id=>!id.startsWith('bot'))};for(const id of o.ord)o.M[id]=H.M[id];ls.set('host',o)};
@@ -264,24 +268,31 @@ function host(){
   cli=connect(code,['h','s/+','r'],onMsg,s=>{if(code!==H.code)return;st=s;const e=$('#h-net');if(e)e.innerHTML=netHTML(s);last['#h-top']='';draw();
    // 먼저 이 방에 남아 있는 소식을 받아 본 다음에 내 소식을 보내요 (다른 컴퓨터에서 이어 볼 때를 위해)
    if(s==='on')setTimeout(()=>{if(code===H.code){synced=true;pub();cli.pub('r',{w:'h'},1)}},DEMO?0:1200)})});
-  setTimeout(()=>{if(code===H.code&&st!=='on'&&!H.ord.length&&H.ph==='lobby'&&!DEMO&&!TEST&&window.mqtt){Object.assign(H,fresh((brokerOf(H.code)+1)%3));save();dial();draw()}},10000)}
+  setTimeout(()=>{if(code===H.code&&st!=='on'&&!H.ord.length&&H.ph==='lobby'&&!DEMO&&!TEST&&window.mqtt){Object.assign(H,fresh((brokerOf(H.code)+1)%3));save();dial();draw()}},20000)}
  function onHost(d){if(d.tk!==th){if(d.tk&&!H.ord.length&&H.ph==='lobby'){Object.assign(H,fresh(brokerOf(H.code)));save();dial();draw()}return}
   if(!(d.rv>H.rv)){if(d.rv<H.rv)pubSoon();return}
   if(d.gid!==H.gid){for(const id of H.ord)blank(H.M[id])}
   Object.assign(H,{gid:String(d.gid),ph:['lobby','play','end'].includes(d.ph)?d.ph:'lobby',rv:+d.rv||1,ts:+d.ts||0,te:+d.te||0,mk:d.mk&&typeof d.mk==='object'?d.mk:{}});(d.k||[]).forEach(id=>{if(!H.kick[id])H.kick[id]=Date.now();drop(id)});if(H.ph!=='lobby'&&tab==='join'&&!H.ts)tab='prog';save();draw()}
  const blank=m=>Object.assign(m,{o:null,a:[],t0:0,t1:0,lv:0,f:0}),drop=id=>{delete H.M[id];H.ord=H.ord.filter(x=>x!==id)};
- function onMsg(t,d){if(t==='h'){onHost(d);return}if(t==='r'){if(d.w==='l')pub();return}const id=t.split('/').pop();if(!/^[a-z0-9]{8,14}$/.test(id)||H.kick[id])return;const n=String(d.n||'').replace(/\s+/g,' ').trim().slice(0,10);if(!n)return;
+ function onMsg(t,d){if(t==='h'){onHost(d);return}if(t==='r'){if(d.w==='l'){pub();const c=cli;zip(snap()).then(z=>c.pub('full',z,1))}return}if(t==='full')return;const id=t.split('/').pop();if(!/^[a-z0-9]{8,14}$/.test(id)||H.kick[id])return;const n=String(d.n||'').replace(/\s+/g,' ').trim().slice(0,10);if(!n)return;
   let m=H.M[id];if(!m){if(H.ord.length>=60)return;m=H.M[id]=blank({});H.ord.push(id);pubSoon()}m.n=n;m.seen=Date.now();
   if(d.g===H.gid&&Array.isArray(d.o)&&Array.isArray(d.a)){const o=[...new Set(d.o.map(x=>x|0))].filter(x=>x>=0&&x<NQ),a=d.a.slice(0,o.length).map(x=>String(x==null?'':x).slice(0,30));
    if(!m.o||a.length>=m.a.length){const f=d.f?1:0,nw=f&&!m.f;Object.assign(m,{o,a,t0:+d.t0||0,t1:+d.t1||0,lv:clamp(d.lv|0,0,999),f});if(nw)pubSoon()}}
   else if(d.g!==H.gid&&m.o)blank(m);later()}
  let lt=0;const later=()=>{if(!lt)lt=setTimeout(()=>{lt=0;save();draw()},200)};
 
+ /* --- 결과 맡겨 두기: 이 컴퓨터를 꺼도 다른 컴퓨터에서 불러올 수 있게, 시험 전체를 잠가서 두 서버에 보관해요 --- */
+ const snap=()=>{const M={},ord=H.ord.filter(id=>!id.startsWith('bot'));for(const id of ord){const{n,o,a,t0,t1,lv,f}=H.M[id];M[id]={n,o,a,t0,t1,lv,f}}return{v:BANK.v,tk:th,gid:H.gid,ph:H.ph,rv:H.rv,ts:H.ts,te:H.te,mk:H.mk,k:Object.keys(H.kick),M,ord}};
+ let arcS='',arcT=0,arcN=0;
+ function arc(now){if(DEMO||st!=='on'||!synced)return;const o=snap(),g=JSON.stringify(o);if(g===arcS||H.ph==='lobby'&&!arcS||!now&&Date.now()-arcT<25000)return;arcS=g;arcT=Date.now();const n=++arcN;
+  zip(o).then(z=>{for(const b of[1,2]){let k,ok=0;k=connect(H.code,[],()=>{},x=>{if(x==='on'&&!ok){ok=1;if(n===arcN)k.pub('arc',z);setTimeout(()=>k.end(),4000)}},b);setTimeout(()=>{if(!ok)k.end()},40000)}})}
+ const unarc=code=>{if(!DEMO)for(const b of[1,2]){let k;k=connect(code,[],()=>{},x=>{if(x==='on'){k.clear('arc');setTimeout(()=>k.end(),3000)}},b);setTimeout(()=>k.end(),30000)}};
+
  /* --- 시험 흐름 --- */
  function start(){H.ph='play';H.gid=rid(8);H.ts=Date.now();H.te=0;H.mk={};for(const id of H.ord)blank(H.M[id]);for(const id in bots)bots[id].o=null;tab='prog';change()}
- function finish(){H.ph='end';H.te=Date.now();tab='res';change()}
- function again(){H.ph='lobby';H.gid=rid(8);H.ts=H.te=0;H.mk={};for(const id of [...H.ord])if(!on(id)&&!bots[id]){cli.clear('s/'+id);drop(id)}for(const id of H.ord)blank(H.M[id]);for(const id in bots)bots[id].o=null;tab='join';open=null;if(dlg.open)dlg.close();change()}
- function mark(i,k,v){const m=H.mk[i]=H.mk[i]||{};if(V[i].has(k)===!!v)delete m[k];else m[k]=v?1:0;if(!Object.keys(m).length)delete H.mk[i];change()}
+ function finish(){H.ph='end';H.te=Date.now();tab='res';change();arc(1);setTimeout(()=>arc(1),4000)}
+ function again(){H.ph='lobby';H.gid=rid(8);H.ts=H.te=0;H.mk={};for(const id of [...H.ord])if(!on(id)&&!bots[id]){cli.clear('s/'+id);drop(id)}for(const id of H.ord)blank(H.M[id]);for(const id in bots)bots[id].o=null;tab='join';open=null;if(dlg.open)dlg.close();change();arc(1)}
+ function mark(i,k,v){const m=H.mk[i]=H.mk[i]||{};if(V[i].has(k)===!!v)delete m[k];else m[k]=v?1:0;if(!Object.keys(m).length)delete H.mk[i];change();clearTimeout(mark.t);mark.t=setTimeout(()=>arc(1),1500)}
 
  /* --- 연습 학생 (선생님이 혼자 시험해 볼 때) --- */
  const BN=['하늘','바다','구름','별빛','노을','새싹','도토리','호두','딸기','우주','번개','파도','햇살','단풍','눈송이','솜사탕'];
@@ -316,9 +327,15 @@ function host(){
  function pcs(){open=null;last['#dlg']='';dlg.innerHTML=`<div class="dg"><div class="cl"><h2>다른 컴퓨터에서 보기</h2><span class="sp"></span><button class="btn w s" data-act="close">닫기</button></div><div class="two"><section><h3>지금 시험을 다른 컴퓨터에서</h3><p style="margin:.5em 0">다른 컴퓨터에서 이 주소를 열고, '다른 컴퓨터에서 보기'에 아래 두 번호를 넣으세요.</p><p>방 번호 <span class="bn">${H.code}</span></p><p>선생님 번호 <span class="bn" id="h-tk">••••</span> <button class="btn w s" data-act="tk">보이기</button></p><p class="sm" style="margin-top:.5em">선생님 번호는 학생에게 보이지 않게 해 주세요.</p></section><section><h3>하던 시험을 여기로</h3><form data-f="load" style="margin-top:.5em"><label for="h-lc">방 번호</label><input id="h-lc" name="c" inputmode="numeric" maxlength="5" autocomplete="off"><label for="h-lt">선생님 번호</label><input id="h-lt" name="t" inputmode="numeric" maxlength="4" autocomplete="off"><button class="btn" type="submit" id="h-ld">불러오기</button><p class="sm" id="h-lm" role="status"></p></form></section></div></div>`;dlg.showModal()}
  // 방 번호와 선생님 번호가 맞으면 그 방의 시험을 이 컴퓨터로 이어 받아요
  async function load(c,t){const say=m=>{const e=$('#h-lm');if(e)e.textContent=m},btn=$('#h-ld');if(c.length!==5||t.length!==4){say('방 번호는 숫자 5개, 선생님 번호는 숫자 4개예요.');return}
-  if(c===H.code){say('지금 보고 있는 시험이에요.');return}btn.disabled=true;say('찾고 있어요.');const want=await sha(c+':'+t);let done=false,bad=false;
-  const k=connect(c,['h'],(_,d)=>{if(done)return;if(d.tk!==want){bad=true;return}done=true;k.end();if(cli)wipe();Object.assign(H,fresh(),{code:c,tk:t,gid:String(d.gid),ph:d.ph,rv:+d.rv||1,ts:+d.ts||0,te:+d.te||0,mk:d.mk||{},kick:{}});(d.k||[]).forEach(id=>H.kick[id]=Date.now());bots={};tab=H.ph==='lobby'?'join':H.ph==='end'?'res':'prog';dlg.close();save();dial();draw();toast('시험을 불러왔어요')},x=>{if(x==='on')setTimeout(()=>k.pub('r',{w:'l'},1),900)});
-  setTimeout(()=>{if(done)return;done=true;k.end();if(btn.isConnected)btn.disabled=false;say(bad?'선생님 번호가 맞지 않아요.':'그 방을 찾지 못했어요. 번호와 인터넷 연결을 확인해 주세요.')},12000)}
+  if(c===H.code){say('지금 보고 있는 시험이에요.');return}btn.disabled=true;say('찾고 있어요. 10초쯤 걸려요.');const want=await sha(c+':'+t);let done=false,bad=false,best=null;const ks=[];
+  const stop=()=>{done=true;ks.forEach(k=>k.end())};
+  const take=d=>{stop();if(cli)wipe();Object.assign(H,fresh(),{code:c,tk:t,gid:String(d.gid),ph:['lobby','play','end'].includes(d.ph)?d.ph:'lobby',rv:+d.rv||1,ts:+d.ts||0,te:+d.te||0,mk:d.mk||{},kick:{},M:{},ord:[]});(d.k||[]).forEach(id=>H.kick[id]=Date.now());
+   for(const id of d.ord||[]){const m=d.M[id];if(m&&/^[a-z0-9]{8,14}$/.test(id)){H.M[id]=Object.assign(blank({}),m,{a:Array.isArray(m.a)?m.a:[],seen:0});H.ord.push(id)}}
+   bots={};arcS='';tab=H.ph==='lobby'?'join':H.ph==='end'?'res':'prog';dlg.close();save();dial();draw();toast('시험을 불러왔어요')};
+  const see=async(x,live)=>{const d=await unzip(x);if(done||!d)return;if(d.tk!==want){bad=true;return}if(live){take(d);return}if(!best||d.rv>best.rv||d.rv===best.rv&&JSON.stringify(d).length>JSON.stringify(best).length)best=d};
+  ks.push(connect(c,['full'],(_,d)=>see(d,1),x=>{if(x==='on')for(const w of[500,3000])setTimeout(()=>{if(!done)ks[0].pub('r',{w:'l'},1)},w)}));
+  for(const b of[1,2])ks.push(connect(c,['arc'],(_,d)=>see(d,0),()=>{},b));
+  let n=0;const h=setInterval(()=>{if(done){clearInterval(h);return}n++;if(best&&n>=7){clearInterval(h);take(best);return}if(n<20&&!(bad&&n>=9))return;clearInterval(h);stop();if(btn.isConnected)btn.disabled=false;say(bad?'선생님 번호가 맞지 않아요.':'그 방을 찾지 못했어요. 번호와 인터넷 연결을 확인하고 다시 눌러 주세요.')},1000)}
  // 아무도 들어오지 않은 방만 서버에서 지워요
  function wipe(){if(H.ph==='lobby'&&!H.ord.some(id=>!id.startsWith('bot')))cli.clear('h')}
 
@@ -338,7 +355,7 @@ function host(){
   else if(a==='start')start();
   else if(a==='finish')twice(b,finish);
   else if(a==='again')twice(b,again);
-  else if(a==='room')twice(b,()=>{H.ord.forEach(id=>cli.clear('s/'+id));cli.clear('h');bots={};Object.assign(H,fresh(brokerOf(H.code)));save();dial();draw()});
+  else if(a==='room')twice(b,()=>{H.ord.forEach(id=>cli.clear('s/'+id));cli.clear('h');if(arcS){unarc(H.code);arcS=''}bots={};Object.assign(H,fresh(brokerOf(H.code)));save();dial();draw()});
   else if(a==='bots'){addBots(5);draw()}
   else if(a==='nobots'){for(const id in bots)drop(id);bots={};save();draw()}
   else if(a==='kick'){const id=b.dataset.id;conf.kick=conf.kick||{};if(H.ph!=='lobby'&&H.M[id]&&H.M[id].o&&!(conf.kick[id]>Date.now())){conf.kick[id]=Date.now()+4000;toast(`${nameOf(id)}의 답이 지워져요. 한 번 더 누르면 내보내요`);return}H.kick[id]=Date.now();drop(id);cli.clear('s/'+id);change()}
@@ -352,7 +369,7 @@ function host(){
   else if(a==='csv'){const s='\ufeff'+sheetRows(true).map(r=>r.map(v=>`"${safe(v).replace(/"/g,'""')}"`).join(',')).join('\r\n'),u=URL.createObjectURL(new Blob([s],{type:'text/csv'})),l=document.createElement('a');l.href=u;l.download=`사회시험_${day()}.csv`;l.click();setTimeout(()=>URL.revokeObjectURL(u),5000);toast('파일로 저장했어요')}};
  root.addEventListener('click',click);dlg.addEventListener('click',click);dlg.addEventListener('close',()=>{open=null});
  dlg.addEventListener('submit',e=>{e.preventDefault();load(e.target.elements.c.value.replace(/\D/g,''),e.target.elements.t.value.replace(/\D/g,''))});
- setInterval(botTick,400);setInterval(()=>{draw();for(const k in H.kick)if(Date.now()-H.kick[k]>3*3600e3)delete H.kick[k]},4000);setInterval(pub,10000);
+ setInterval(botTick,400);setInterval(()=>{draw();for(const k in H.kick)if(Date.now()-H.kick[k]>3*3600e3)delete H.kick[k]},4000);setInterval(pub,10000);setInterval(()=>arc(H.ph==='play'&&H.ord.length>0&&H.ord.every(id=>H.M[id].f)),5000);
  save();dial();draw();window.__host={H,L,perQ,start,finish,again,addBots,draw,get bots(){return bots}};return window.__host}
 
 /* =====================================================================
